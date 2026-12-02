@@ -30,18 +30,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v7
-      - uses: azure/setup-helm@v4
-        with:
-          version: v3.20.0
-      - name: Validate Helm chart
-        run: |
-          helm lint chart
-          helm lint chart --set internalTLS.enabled=true
-          helm template lolcatz chart --namespace chart-review >/dev/null
-          helm template lolcatz chart --namespace chart-review --set admin.enabled=false >/dev/null
-          helm template lolcatz chart --namespace chart-review --set internalTLS.enabled=true >/dev/null
-          helm template lolcatz chart --namespace chart-review --set internalTLS.enabled=true,admin.enabled=false >/dev/null
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.26'
           cache-dependency-path: services/go.sum
@@ -52,7 +41,7 @@ jobs:
           S3_USE_SSL: "true"
         working-directory: services
         run: go test ./...
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: '26'
           cache: npm
@@ -102,12 +91,9 @@ jobs:
         if: always()
         run: docker compose down -v
 
+
   images:
     needs: [checks, compose]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -142,124 +128,27 @@ jobs:
             dockerfile: services/Dockerfile.tagger-model
           - service: frontend
             dockerfile: services/Dockerfile.frontend
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - name: Log in to GHCR
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Image tags
-        id: tags
-        env:
-          IMAGE: ghcr.io/${{ github.repository_owner }}/lolcatz-${{ matrix.service }}
-        run: |
-          echo 'tags<<EOF' >> "$GITHUB_OUTPUT"
-          echo "$IMAGE:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_REF" = refs/heads/main ]; then echo "$IMAGE:latest" >> "$GITHUB_OUTPUT"; fi
-          if [ "$GITHUB_REF_TYPE" = tag ]; then echo "$IMAGE:$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"; fi
-          echo EOF >> "$GITHUB_OUTPUT"
-      - name: Build and publish
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ${{ matrix.dockerfile }}
-          target: ${{ matrix.target }}
-          build-args: SERVICE=${{ matrix.go-service }}
-          platforms: linux/amd64
-          load: true
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          tags: ${{ steps.tags.outputs.tags }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.url=https://github.com/codemowers
-            org.opencontainers.image.vendor=Codemowers OÜ
-            org.opencontainers.image.licenses=MIT
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=${{ matrix.service }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
-      - name: Scan image vulnerabilities
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ghcr.io/${{ github.repository_owner }}/lolcatz-${{ matrix.service }}:${{ github.sha }}
-          scanners: vuln
-          format: sarif
-          output: vulnerabilities.sarif
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vulnerabilities-${{ matrix.service }}
-          path: vulnerabilities.sarif
-      - name: Record immutable release image
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          SERVICE: ${{ matrix.service }}
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          key="$SERVICE"
-          if [ "$key" = tagger-model ]; then key=taggerModel; fi
-          printf '%s:\n  image: ghcr.io/%s/lolcatz-%s@%s\n' "$key" "$GITHUB_REPOSITORY_OWNER" "$SERVICE" "$DIGEST" > "$SERVICE.yaml"
-      - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v')
-        with:
-          name: release-image-${{ matrix.service }}
-          path: ${{ matrix.service }}.yaml
-
-  release:
-    needs: images
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: release-image-*
-          path: release-images
-          merge-multiple: true
-      - name: Assemble release values
-        run: |
-          printf '# Source and configuration revision: %s\n' "$GITHUB_SHA" > release-values.yaml
-          cat release-images/*.yaml >> release-values.yaml
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-values
-          path: release-values.yaml
-
-  chart:
-    needs: images
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    uses: codemowers/workflows/.github/workflows/oci-image.yaml@v2.1.0
     permissions:
       contents: read
       packages: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: azure/setup-helm@v4
-        with:
-          version: v3.20.0
-      - uses: docker/setup-buildx-action@v4
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Package chart with release images
-        env:
-          VERSION: ${{ github.ref_name }}
-          OWNER: ${{ github.repository_owner }}
-        run: |
-          version="${VERSION#v}"
-          mkdir -p "$RUNNER_TEMP/chart" "$RUNNER_TEMP/package"
-          cp -R chart/. "$RUNNER_TEMP/chart/"
-          sed -i "s|^imageRegistry:.*|imageRegistry: ghcr.io/${OWNER}|" "$RUNNER_TEMP/chart/values.yaml"
-          for service in uploader admin comments browse search exif thumbnailer ocr tagger tagger-model frontend; do
-            image="ghcr.io/${OWNER}/lolcatz-${service}:${VERSION}"
-            digest="$(docker buildx imagetools inspect "$image" | awk '/Digest:/ { print $2; exit }')"
-            test -n "$digest"
-            sed -i "s|image: lolcatz-${service}:latest|image: lolcatz-${service}@${digest}|" "$RUNNER_TEMP/chart/values.yaml"
-          done
-          helm package "$RUNNER_TEMP/chart" --destination "$RUNNER_TEMP/package" --version "$version" --app-version "$VERSION"
-          helm push "$RUNNER_TEMP/package/lolcatz-$version.tgz" "oci://ghcr.io/${OWNER}/charts"
+    with:
+      image: lolcatz-${{ matrix.service }}
+      file: ${{ matrix.dockerfile }}
+      target: ${{ matrix.target }}
+      build-args: SERVICE=${{ matrix.go-service }}
+      labels: org.opencontainers.image.licenses=MIT
+
+  chart:
+    needs: images
+    uses: codemowers/workflows/.github/workflows/helm-chart.yaml@v2.1.0
+    permissions:
+      contents: read
+      packages: write
+    with:
+      images: >-
+        lolcatz-uploader lolcatz-admin lolcatz-comments lolcatz-browse lolcatz-search lolcatz-exif lolcatz-thumbnailer lolcatz-ocr lolcatz-tagger lolcatz-tagger-model lolcatz-frontend
+      template-args: |
+        --set admin.enabled=false
+        --set internalTLS.enabled=true
+        --set internalTLS.enabled=true,admin.enabled=false
